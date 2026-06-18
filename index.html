@@ -1,0 +1,640 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Duper Dario Bros: Grand Library Run v15</title>
+<style>
+  html, body { margin:0; padding:0; background:#090b12; color:white; font-family:system-ui, Arial, sans-serif; overflow:hidden; }
+  #wrap { display:flex; flex-direction:column; align-items:center; gap:8px; padding:8px; }
+  canvas { background:linear-gradient(#0b1020, #14213d 60%, #0b1020); border:4px solid #f7d354; box-shadow:0 0 24px #f7d35455; image-rendering:pixelated; max-width:100%; }
+  #help { width:min(960px, 96vw); font-size:14px; color:#f8f8f8; display:flex; justify-content:space-between; gap:16px; flex-wrap:wrap; }
+  .pill { border:1px solid #f7d354; padding:5px 8px; border-radius:999px; background:#111827; }
+</style>
+</head>
+<body>
+<div id="wrap">
+    <div id="help">
+    <span class="pill">Move: ← → / A D</span>
+    <span class="pill">Jump: Space / W / ↑ — press again for helper jump</span>
+    <span class="pill">Duck: ↓ / S to crouch under low spaces</span>
+    <span class="pill">Boss: press F to shoot collected coins</span>
+    <span class="pill">Goal: KEY + LIBRARY BOOK + defeat Duppa! Dowser = open Library Door</span>
+  </div>
+  <canvas id="game" width="960" height="560"></canvas>
+</div>
+<script>
+(() => {
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+const W = canvas.width, H = canvas.height;
+
+const groundY = 500;
+const keys = {};
+let state = 'title';
+let stage = 1;
+let camX = 0;
+let worldW = 2100;
+let coins = 0;
+let shots = [];
+let particles = [];
+let message = '';
+let messageTimer = 0;
+let rememberedBook = '';
+let invuln = 0;
+let stompChain = 0;
+let keyHiddenStage = 6; // key starts deeper in the adventure, not at the beginning
+let bookHiddenStage = 4; // Library Book Token starts clearly in Stage 4
+
+const books = [
+  '20,000 Leagues Under the Seas', 'The Giver', 'Holes', 'Wonder',
+  'A Wrinkle in Time', 'The Wild Robot', 'Frindle', 'The City of Ember',
+  'The One and Only Ivan', 'Percy Jackson: The Lightning Thief'
+];
+
+function spawnFlyingKey(b){
+  // The key is not collected instantly. It pops out, flies away, and must be caught in time.
+  particles.push({type:'flyingKey',x:b.x+12,y:b.y-8,w:26,h:18,vx:2.4+stage*.18,vy:-6.2,life:520,spin:0});
+  say('The library key popped out! Chase it before it escapes!',170);
+}
+function moveKeyToLaterStage(){
+  if(player.hasKey) return;
+  // If the flying key escapes, move it to the next available stage.
+  keyHiddenStage = Math.min(10, Math.max(stage+1, keyHiddenStage+1));
+  say('The key escaped! It hid again in Stage '+keyHiddenStage+'.',170);
+}
+function advanceKeyIfNeeded(){
+  if(player.hasKey) return;
+  // Fix: even if the player NEVER hits the key block, the key follows them forward.
+  // Stage 6 missed -> Stage 7, Stage 7 missed -> Stage 8, Stage 8 missed -> Stage 9, Stage 9 missed -> Stage 10 last chance.
+  if(stage >= 6 && stage >= keyHiddenStage){
+    keyHiddenStage = Math.min(10, stage + 1);
+    say('You left without the key. It moved ahead to Stage '+keyHiddenStage+'!',170);
+  }
+}
+function advanceBookIfNeeded(){
+  if(player.hasBook) return;
+  // The Library Book Token is now impossible to miss permanently.
+  // If Dario leaves the book stage without it, the token moves forward too.
+  if(stage >= 4 && stage >= bookHiddenStage){
+    bookHiddenStage = Math.min(10, stage + 1);
+    say('You still need the LIBRARY BOOK. It moved ahead to Stage '+bookHiddenStage+'!',170);
+  }
+}
+
+
+const player = {
+  x:60, y:groundY-48, w:34, h:48, vx:0, vy:0, speed:4.2,
+  onGround:false, jumps:0, maxJumps:2, lives:5, hasKey:false, hasBook:false,
+  mushroom:false, star:0, facing:1, color:'#e5484d', crouching:false
+};
+
+let platforms=[], blocks=[], enemies=[], doors=[], lava=[], tunnels=[], boss=null, stageStartX=60;
+
+function rects(a,b){return a.x < b.x+b.w && a.x+a.w > b.x && a.y < b.y+b.h && a.y+a.h > b.y;}
+function clamp(v,a,b){return Math.max(a, Math.min(b, v));}
+function say(t, n=130){message=t; messageTimer=n;}
+function resetPlayer(){ const standH = player.mushroom ? 58 : 48; player.maxJumps = stage===10 ? 3 : 2; player.h=standH; player.crouching=false; player.x=stageStartX; player.y=groundY-player.h; player.vx=0; player.vy=0; player.onGround=false; player.jumps=0; camX=0; invuln=80; stompChain=0;}
+function loseLife(){ if(player.star>0) return; player.lives--; say('Safety reset! Back to the start of this stage.',100); if(player.lives<=0){ state='gameover'; } else resetPlayer(); }
+
+function addBlock(x, y, item='coin', kind='normal'){
+  // IMPORTANT: blocks are deliberately raised from the ground.
+  // Standing player top is 452 when ground is 500. Block bottoms below are 350, 330, or 310.
+  // That leaves clear room underneath and makes the jump collide with the bottom.
+  blocks.push({x,y,w:42,h:42,item,hit:false,kind,bounce:0});
+}
+function addPlatform(x,y,w,h=22){platforms.push({x,y,w,h});}
+function addEnemy(x,y,type='goomba', speed=1.2, hp=1){enemies.push({x,y,w:34,h:34,type,speed,hp,dir:Math.random()<.5?-1:1, alive:true, falling:false, fallVy:0, min:x-120, max:x+180});}
+function addDoor(x,y,label, target, locked=false){doors.push({x,y,w:48,h:70,label,target,locked});}
+function addPit(x,w){lava.push({x,y:groundY+4,w,h:80});}
+function addTunnel(x,y,w,h){tunnels.push({x,y,w,h});}
+function addCoinLine(x,y,count,gap=44){ for(let i=0;i<count;i++) particles.push({type:'coin',x:x+i*gap,y,w:18,h:18,taken:false}); }
+
+function makeStage(n){
+  platforms=[]; blocks=[]; enemies=[]; doors=[]; lava=[]; tunnels=[]; shots=[]; particles=[]; boss=null;
+  worldW = n===10 ? 1900 : 2000 + n*80;
+  stageStartX=60;
+  resetPlayer();
+  if(n===1){
+    say('Mission: Duper Dario must find a book, unlock the library, and remember what to read!',220);
+  } else if(n===2) say('Stage 2: no cliffs now. Use the ground route, jump under blocks, and enter the door.',160);
+  else if(n===bookHiddenStage && !player.hasBook) say('Stage '+n+': find the glowing LIBRARY BOOK TOKEN block. Hit it from underneath!',190);
+  else if(n===keyHiddenStage && !player.hasKey) say('Stage '+n+': the hidden key is somewhere in one reachable question block. Hit it, then catch it!',180);
+  else if(n===10 && !player.hasKey) say('Stage 10: last chance! Hit the glowing key block before fighting Duppa! Dowser.',190);
+  else say('Stage '+n+': harder route, faster enemies, better reading rewards — no cliffs.',120);
+
+  addPlatform(0, groundY, worldW, 80);
+
+  // No cliffs: solid ground runs across every stage so players cannot fall at the beginning.
+  // Low reading tunnels: standers cannot fit, but crouching with Down/S passes through.
+  if(n>=2 && n<10){
+    addTunnel(335 + (n%3)*80, groundY-70, 160, 34);
+    addTunnel(1320 + (n%2)*120, groundY-70, 170, 34);
+  }
+
+  // varied stage platforms. Every question block gets a platform or ground space underneath.
+  const layouts = [
+    [[210,410,160],[520,390,170],[830,370,170],[1190,350,170],[1540,380,180]],
+    [[180,405,130],[420,365,150],[710,415,140],[1030,355,160],[1340,330,180],[1690,390,170]],
+    [[250,390,160],[570,335,160],[850,405,120],[1120,360,150],[1410,315,160],[1760,370,160]],
+    [[170,410,120],[360,360,140],[640,330,160],[920,405,130],[1200,350,160],[1510,320,160],[1810,385,140]],
+    [[230,380,140],[500,420,130],[760,350,160],[1060,315,160],[1330,405,130],[1600,350,170],[1900,310,160]],
+    [[160,420,120],[380,375,130],[620,330,150],[920,390,130],[1180,345,150],[1450,310,150],[1750,360,170],[2050,330,140]],
+    [[220,405,130],[470,350,150],[720,300,150],[1010,390,130],[1270,335,150],[1530,290,150],[1830,365,160],[2140,320,140]],
+    [[150,390,130],[350,340,130],[560,295,140],[820,405,120],[1080,350,140],[1320,305,140],[1580,380,150],[1850,330,150],[2170,300,140]],
+    [[160,420,110],[330,370,120],[520,320,130],[760,280,140],[1020,405,120],[1250,350,140],[1490,300,140],[1740,360,150],[2040,310,150],[2300,285,130]],
+  ];
+  const chosen = layouts[(n-1)%layouts.length];
+  chosen.forEach(p => addPlatform(p[0],p[1],p[2]));
+
+  // Coins along the route, increasing by stage.
+  addCoinLine(160, 455, 5+n%3);
+  chosen.forEach((p, idx)=> addCoinLine(p[0]+15, p[1]-26, Math.min(5,2+idx%4), 36));
+
+  // Question blocks: bottom is 350/330/310, clearly above Dario's standing head and reachable by jumps.
+  // Blocks placed centered over route/platforms so the player can stand underneath them.
+  const lowY = 308;   // bottom 350, normal jump from ground/platform can hit
+  const midY = 288;   // bottom 330, double/helper jump or platform jump
+  const highY = 268;  // bottom 310, accessible from a nearby platform or mushroom/double jump
+
+  addBlock(255, lowY, 'mushroom', 'normal');
+  addBlock(560, n>=2?midY:lowY, 'star', 'double');
+  addBlock(880, lowY, 'coin', 'normal');
+  addBlock(1185, midY, 'coin', 'double');
+  addBlock(1500, midY, 'coin', 'double');
+
+  // Key is deeper in the game and never collected instantly. It flies away and must be caught.
+  if(!player.hasKey && n===keyHiddenStage) addBlock(640, midY, 'key', 'double');
+  if(!player.hasBook && n===bookHiddenStage) addBlock(1060, highY, 'book', 'mushroom');
+  if(n!==keyHiddenStage) addBlock(650 + n*22, lowY, n%2?'coin':'mushroom', 'normal');
+  if(n!==bookHiddenStage) addBlock(1030 + n*20, midY, n%3?'coin':'star', 'double');
+
+  // Add explicit helper platforms under high blocks so there is no impossible block.
+  if(n>=5){
+    addPlatform(985+n*20, 395, 150); // stand here, jump into high/mid block
+  }
+
+  // enemies get faster and tougher every stage
+  const enemyCount = Math.min(2+n, 12);
+  for(let i=0;i<enemyCount;i++){
+    const ex = 520 + i*155 + (n*29)%90;
+    const hp = n>6 && i%3===0 ? 2 : 1;
+    const sp = 0.9 + n*0.22 + (i%3)*0.2;
+    addEnemy(ex, groundY-34, hp>1?'shieldbug':'goomba', sp, hp);
+  }
+
+  // doors: some shortcuts go to library only when key/book found, normal exit advances stages.
+  addDoor(worldW-160, groundY-70, n===10?'Grand Library':'Next Stage', n===10?'library':'next', n===10);
+  if(n===4 || n===7 || n===9){ addDoor(1220, groundY-70, 'Library Shortcut', 'library', true); }
+
+  if(n===10){
+    enemies=[]; lava=[]; tunnels=[];
+    platforms=[
+      {x:0,y:groundY,w:worldW,h:80},
+      {x:220,y:410,w:210,h:22},
+      {x:560,y:360,w:220,h:22},
+      {x:900,y:315,w:210,h:22},
+      {x:1230,y:385,w:220,h:22}
+    ];
+    addCoinLine(120,455,20,34);
+    addCoinLine(570,330,7,34);
+    addCoinLine(930,285,6,34);
+    addBlock(250,308,'star','normal'); addBlock(480,288,'coin','double'); addBlock(720,308,'mushroom','normal'); addBlock(1010,288,'star','double'); addBlock(1160,308,'coin','normal');
+    if(!player.hasBook){ bookHiddenStage = 10; addBlock(590,288,'book','double'); }
+    if(!player.hasKey){
+      keyHiddenStage = 10;
+      addBlock(690,288,'key','double');
+      say('Last chance! Get KEY + BOOK, then defeat Duppa! Dowser to open the Grand Library Door.',260);
+    }
+    boss={x:1480,y:groundY-150,w:170,h:150,hp:150, maxHp:150, dir:-1, cooldown:0, alive:true, flash:0, phase:1, baseY:groundY-150, touchCooldown:0};
+    addDoor(1740,groundY-70,'Grand Library','library',true);
+    say('Final Stage! Duppa! Dowser is on his own ground layer. Platforms do NOT stop him. Use platforms + triple jump, keep distance, turn, and press F!',300);
+  }
+}
+
+function hitBlock(b){
+  if(b.hit){ say('That block is already opened. Try another glowing ? block.',45); return; }
+  b.hit=true; b.bounce=10;
+  if(b.item==='coin'){ coins+=5; say('+5 coins! These become boss ammo.',70); }
+  if(b.item==='mushroom'){ const feet=player.y+player.h; player.mushroom=true; player.h=58; player.y=feet-player.h; player.maxJumps=2; say('Mushroom boost! Taller jump reach!',100); }
+  if(b.item==='star'){ player.star=560; say('Star power! Dario changes color and enemies cannot hurt him.',120); }
+  if(b.item==='key'){ spawnFlyingKey(b); }
+  if(b.item==='book'){ player.hasBook=true; say('LIBRARY BOOK ✓ You found the reading token! Now get KEY ✓ and defeat Duppa.',190); }
+  for(let i=0;i<12;i++) particles.push({type:'spark',x:b.x+21,y:b.y+21,vx:(Math.random()*4-2),vy:(Math.random()*-4-1),life:35});
+}
+
+function wouldCollideAt(nx, ny, nw, nh){
+  const test={x:nx,y:ny,w:nw,h:nh};
+  for(const b of blocks) if(rects(test,b)) return true;
+  for(const t of tunnels) if(rects(test,t)) return true;
+  return false;
+}
+function setCrouch(wantsCrouch){
+  const standH = player.mushroom ? 58 : 48;
+  const crouchH = player.mushroom ? 36 : 30;
+  const feet = player.y + player.h;
+  if(wantsCrouch && player.onGround){
+    player.crouching = true;
+    player.h = crouchH;
+    player.y = feet - player.h;
+  } else if(player.crouching){
+    // Only stand up when there is room above Dario's head.
+    if(!wouldCollideAt(player.x, feet-standH, player.w, standH)){
+      player.crouching = false;
+      player.h = standH;
+      player.y = feet - player.h;
+    }
+  } else {
+    player.h = standH;
+  }
+}
+function controls(){
+  let left=keys.ArrowLeft||keys.a||keys.A, right=keys.ArrowRight||keys.d||keys.D;
+  const wantsCrouch = keys.ArrowDown || keys.s || keys.S;
+  setCrouch(wantsCrouch);
+  player.vx = 0;
+  const moveSpeed = player.crouching ? player.speed*0.55 : player.speed;
+  if(left){player.vx=-moveSpeed; player.facing=-1;}
+  if(right){player.vx=moveSpeed; player.facing=1;}
+}
+function jump(){
+  if(state==='title'){state='play'; makeStage(1); return;}
+  if(state==='library'||state==='gameover'||state==='win'){return;}
+  if(player.crouching){ setCrouch(false); }
+  if(player.jumps < player.maxJumps){
+    player.vy = player.mushroom ? -15.6 : -14.6;
+    if(stage===10 && player.jumps===2) player.vy = -13.8;
+    player.jumps++;
+    player.onGround=false;
+  }
+}
+function shoot(){
+  if(stage!==10 || state!=='play' || coins<=0 || !boss || !boss.alive) return;
+  coins--;
+  shots.push({x:player.x+player.w/2, y:player.y+20, w:16, h:10, vx:player.facing*11});
+}
+
+function movePlayer(){
+  controls();
+  if(invuln>0) invuln--;
+  if(player.star>0) player.star--;
+  player.x += player.vx;
+  player.x = clamp(player.x, 0, worldW-player.w);
+  player.vy += 0.58;
+  if(player.vy>16) player.vy=16;
+  player.y += player.vy;
+  player.onGround=false;
+
+  // platform collisions from top
+  for(const p of platforms){
+    if(rects(player,p) && player.vy>=0 && player.y+player.h-player.vy <= p.y+8){
+      player.y=p.y-player.h; player.vy=0; player.onGround=true; player.jumps=0;
+    }
+  }
+  // Forgiving question-block hit detection: Dario only needs his head to reach the bottom while moving upward.
+  for(const b of blocks){
+    if(b.hit) continue;
+    const horizontalOverlap = player.x + player.w > b.x + 4 && player.x < b.x + b.w - 4;
+    const prevTop = player.y - player.vy;
+    if(player.vy < 0 && horizontalOverlap && prevTop >= b.y + b.h - 4 && player.y <= b.y + b.h + 10){
+      player.y = b.y + b.h;
+      player.vy = 1.5;
+      hitBlock(b);
+    }
+  }
+
+  // block collisions: bottom hit triggers item
+  for(const b of blocks){
+    if(!rects(player,b)) continue;
+    const prevBottom = player.y + player.h - player.vy;
+    const prevTop = player.y - player.vy;
+    if(player.vy < 0 && prevTop >= b.y + b.h - 6){
+      player.y = b.y + b.h;
+      player.vy = 1.5;
+      hitBlock(b);
+    } else if(player.vy >= 0 && prevBottom <= b.y + 8){
+      player.y = b.y-player.h; player.vy=0; player.onGround=true; player.jumps=0;
+    } else {
+      if(player.x < b.x) player.x = b.x-player.w; else player.x = b.x+b.w;
+    }
+  }
+
+  // Low tunnel collisions: crouch to pass underneath. Standing Dario is pushed back instead of dying.
+  for(const t of tunnels){
+    if(!rects(player,t)) continue;
+    const prevBottom = player.y + player.h - player.vy;
+    const prevTop = player.y - player.vy;
+    if(player.vy < 0 && prevTop >= t.y + t.h - 6){
+      player.y = t.y + t.h; player.vy = 1.2;
+    } else if(player.vy >= 0 && prevBottom <= t.y + 8){
+      player.y = t.y-player.h; player.vy=0; player.onGround=true; player.jumps=0;
+    } else {
+      if(player.x + player.w/2 < t.x + t.w/2) player.x = t.x-player.w; else player.x = t.x+t.w;
+      say('Duck with ↓ or S to go under low block spaces.',45);
+    }
+  }
+  if(player.y > H+120) loseLife();
+  camX = clamp(player.x - 320, 0, worldW-W);
+}
+
+function defeatEnemy(e){
+  e.hp--;
+  player.vy = -10.5;
+  player.onGround = false;
+  player.jumps = 1; // after a stomp, the next jump is still safe/available
+  stompChain = 18;
+  if(e.hp<=0){
+    e.falling = true;
+    e.alive = false; // no more damage once stomped
+    e.fallVy = -5;
+    coins += 2;
+    say('Stomp! Enemy knocked down. +2 coins.',45);
+  } else {
+    say('Strong enemy weakened! Jump on it again.',45);
+  }
+}
+function updateEnemies(){
+  if(stompChain>0) stompChain--;
+  for(const e of enemies){
+    if(e.falling){
+      e.y += e.fallVy;
+      e.fallVy += .65;
+      continue;
+    }
+    if(!e.alive) continue;
+    e.x += e.speed * e.dir;
+    if(e.x<e.min || e.x>e.max) e.dir*=-1;
+    if(rects(player,e)){
+      const prevBottom = player.y + player.h - player.vy;
+      const comingFromAbove = prevBottom <= e.y + 14;
+      const feetAreHighEnough = player.y + player.h <= e.y + 24;
+      const fallingOrChain = player.vy >= -1 || stompChain > 0;
+      if(player.star>0){
+        defeatEnemy(e);
+      } else if(fallingOrChain && (comingFromAbove || feetAreHighEnough)){
+        defeatEnemy(e);
+      } else if(invuln<=0) {
+        // A helper/second jump near an enemy should not cause an unfair instant death.
+        // If Dario is airborne and touches the upper half, bounce him away safely.
+        if(!player.onGround && player.y + player.h < e.y + e.h*0.65){
+          player.vy = -8;
+          player.x -= player.facing * 18;
+          invuln = 28;
+          say('Close jump! Aim for the top to stomp enemies.',55);
+        } else {
+          player.lives--;
+          say('Ouch! Land on enemies from above to knock them down.',90);
+          if(player.lives<=0) state='gameover'; else resetPlayer();
+        }
+      }
+    }
+  }
+  enemies = enemies.filter(e => !e.falling || e.y < H+140);
+}
+function updateCoinsParticles(){
+  for(const c of particles){
+    if(c.type==='coin' && !c.taken && rects(player,c)){ c.taken=true; coins++; }
+    if(c.type==='spark'){ c.x+=c.vx; c.y+=c.vy; c.vy+=.2; c.life--; }
+    if(c.type==='flyingKey'){
+      c.x += c.vx;
+      c.y += c.vy;
+      c.vy += .18;
+      c.spin += .25;
+      c.life--;
+      if(rects(player,c)){
+        c.taken=true;
+        player.hasKey=true;
+        say(stage===10 ? 'Caught it! KEY ✓ Now defeat Duppa! Dowser to open the Grand Library Door.' : 'Caught it! The library key is yours.',180);
+      } else if(c.life<=0 || c.x>worldW-80 || c.y>groundY-10){
+        c.taken=true;
+        moveKeyToLaterStage();
+      }
+    }
+  }
+  particles = particles.filter(p => {
+    if(p.type==='spark') return p.life>0;
+    if(p.type==='flyingKey') return !p.taken;
+    return true;
+  });
+}
+function finalDoorRequirements(){
+  const hasBoss = !boss || !boss.alive;
+  return {key:player.hasKey, book:player.hasBook, boss:hasBoss, open:player.hasKey && player.hasBook && hasBoss};
+}
+function doorStatusText(d){
+  if(d.target==='library' && stage===10){
+    const r=finalDoorRequirements();
+    return 'Grand Library needs: '+(r.key?'KEY ✓':'KEY')+' + '+(r.book?'LIBRARY BOOK ✓':'LIBRARY BOOK')+' + '+(r.boss?'DUPPA DEFEATED ✓':'DEFEAT DUPPA');
+  }
+  if(d.target==='library') return 'Shortcut needs: KEY + LIBRARY BOOK';
+  return 'Enter door to continue';
+}
+function updateDoors(){
+  for(const d of doors){
+    if(rects(player,d)){
+      const finalLibraryOpen = d.target==='library' && stage===10 && finalDoorRequirements().open;
+      const shortcutOpen = d.target==='library' && stage!==10 && player.hasKey && player.hasBook;
+      const open = !d.locked || finalLibraryOpen || shortcutOpen;
+      if(open){
+        if(d.target==='next'){ advanceBookIfNeeded(); advanceKeyIfNeeded(); stage++; makeStage(stage); }
+        else if(d.target==='library'){ state='library'; }
+      } else {
+        say(doorStatusText(d),110);
+      }
+    }
+  }
+}
+function updateBoss(){
+  if(!boss || !boss.alive) return;
+  boss.phase = boss.hp <= boss.maxHp/2 ? 2 : 1;
+  // Duppa! Dowser has no platform limits: he always chases Dario left/right and never moves upward.
+  boss.y = boss.baseY;
+  const bossCenter = boss.x + boss.w/2;
+  const playerCenter = player.x + player.w/2;
+  boss.dir = playerCenter < bossCenter ? -1 : 1;
+  const chaseSpeed = boss.phase===2 ? 4.35 : 3.65; // faster than regular enemies, but Dario can still outrun and out-platform him
+  boss.x += boss.dir * chaseSpeed;
+  boss.x = clamp(boss.x, 80, worldW-boss.w-80);
+  boss.cooldown--;
+  if(boss.touchCooldown>0) boss.touchCooldown--;
+  if(boss.flash>0) boss.flash--;
+
+  // Duppa! Dowser is too big to stomp. Avoid him by using platforms/jumps, then turn and shoot.
+  if(rects(player,boss) && invuln<=0 && boss.touchCooldown<=0){
+    if(player.star>0){
+      boss.hp -= 8; boss.flash=12; invuln=35; boss.touchCooldown=45; player.vy=-11; player.x -= boss.dir*65;
+      say('STAR CRASH! Duppa! Dowser HP '+Math.max(0,boss.hp)+'/'+boss.maxHp,65);
+      if(boss.hp<=0){ boss.alive=false; say('Duppa! Dowser defeated! KEY + LIBRARY BOOK + DUPPA ✓ The Grand Library Door is open!',280); }
+    } else {
+      player.lives--;
+      invuln=70; boss.touchCooldown=55;
+      player.x -= boss.dir*95; player.vy = -10;
+      say('Duppa touched you! Use platforms/triple jump to clear him, then shoot from distance.',150);
+      if(player.lives<=0) state='gameover';
+    }
+  }
+
+  for(const s of shots){
+    s.x += s.vx;
+    if(rects(s,boss) && !s.hit){
+      s.hit=true;
+      const damage = player.star>0 ? 3 : 1;
+      boss.hp -= damage; boss.flash=10;
+      say((damage>1?'STAR SHOT! ':'Long-range hit! ')+'Duppa! Dowser HP '+Math.max(0,boss.hp)+'/'+boss.maxHp,45);
+      for(let i=0;i<10;i++) particles.push({type:'spark',x:s.x,y:s.y,vx:(Math.random()*5-2.5),vy:(Math.random()*-4-1),life:30});
+      if(boss.hp<=0){ boss.alive=false; say('Duppa! Dowser defeated! KEY + LIBRARY BOOK + DUPPA ✓ The Grand Library Door is open!',280); }
+    }
+  }
+  shots = shots.filter(s=>!s.hit && s.x>0 && s.x<worldW);
+}
+function update(){
+  if(state!=='play') return;
+  movePlayer(); updateEnemies(); updateCoinsParticles(); updateBoss(); updateDoors();
+  if(messageTimer>0) messageTimer--;
+  for(const b of blocks) if(b.bounce>0) b.bounce--;
+}
+
+function drawRect(x,y,w,h,fill,stroke){ctx.fillStyle=fill;ctx.fillRect(x-camX,y,w,h); if(stroke){ctx.strokeStyle=stroke;ctx.lineWidth=2;ctx.strokeRect(x-camX,y,w,h);}}
+function drawText(t,x,y,size=18,color='white',align='left') {ctx.font=`${size}px system-ui, Arial`;ctx.fillStyle=color;ctx.textAlign=align;ctx.fillText(t,x,y);ctx.textAlign='left';}
+function drawWorld(){
+  // background
+  ctx.fillStyle='#0b1020'; ctx.fillRect(0,0,W,H);
+  for(let i=0;i<20;i++){ ctx.fillStyle=i%2?'#152238':'#1b2c4a'; ctx.fillRect((i*160-camX*.35)%W, 80+(i%5)*32, 80, 10); }
+
+  for(const p of platforms) drawRect(p.x,p.y,p.w,p.h,'#7a4f2a','#ffd080');
+  for(const t of tunnels){
+    drawRect(t.x,t.y,t.w,t.h,'#374151','#d1d5db');
+    drawText('DUCK', t.x-camX+42, t.y+23, 14, '#e5e7eb');
+  }
+  // Cliffs removed: floor remains solid across the whole stage.
+
+  for(const b of blocks){
+    const y = b.y - (b.bounce||0);
+    drawRect(b.x,y,b.w,b.h,b.hit?'#4b5563':'#f7c948','#fff3a3');
+    drawText(b.hit?'✓':'?', b.x-camX+13, y+30, 28, b.hit?'#d1d5db':'#1f2937');
+    // Underneath guide marker: shows there is room under block.
+    ctx.globalAlpha=.25; drawRect(b.x+10,b.y+b.h, b.w-20, groundY-(b.y+b.h), '#34d399', null); ctx.globalAlpha=1;
+  }
+  for(const c of particles){
+    if(c.type==='coin' && !c.taken){ ctx.fillStyle='#ffd84d'; ctx.beginPath(); ctx.arc(c.x-camX+9,c.y+9,9,0,Math.PI*2); ctx.fill(); ctx.fillStyle='#7c4a03'; ctx.fillRect(c.x-camX+7,c.y+2,4,14); }
+    if(c.type==='flyingKey' && !c.taken){
+      ctx.save(); ctx.translate(c.x-camX+13, c.y+9); ctx.rotate(Math.sin(c.spin)*.35);
+      ctx.fillStyle='#fde047'; ctx.fillRect(-10,-4,18,8); ctx.beginPath(); ctx.arc(-14,0,7,0,Math.PI*2); ctx.fill();
+      ctx.fillStyle='#0b1020'; ctx.beginPath(); ctx.arc(-14,0,3,0,Math.PI*2); ctx.fill();
+      ctx.fillStyle='#fde047'; ctx.fillRect(6,2,5,8); ctx.fillRect(13,2,5,8); ctx.restore();
+      drawText('CATCH!', c.x-camX-14, c.y-10, 12, '#fde047');
+    }
+    if(c.type==='spark'){ ctx.fillStyle='#fff3a3'; ctx.fillRect(c.x-camX,c.y,4,4); }
+  }
+  for(const e of enemies){
+    if(!e.alive) continue;
+    drawRect(e.x,e.y,e.w,e.h,e.hp>1?'#8b5cf6':'#9a3412','#fef3c7');
+    drawText(e.falling?'↓':(e.hp>1?'2':''),e.x-camX+11,e.y+24,16,'#fff');
+  }
+  for(const d of doors){
+    const finalLibraryOpen = d.target==='library' && stage===10 && finalDoorRequirements().open;
+      const shortcutOpen = d.target==='library' && stage!==10 && player.hasKey && player.hasBook;
+      const open = !d.locked || finalLibraryOpen || shortcutOpen;
+    drawRect(d.x,d.y,d.w,d.h,open?'#16a34a':'#7c2d12','#fde68a');
+    drawText(open?'OPEN':'LOCK',d.x-camX-2,d.y-8,12,open?'#bbf7d0':'#fecaca');
+    if(d.target==='library'){
+      drawText(stage===10?'KEY+BOOK+DUPPA':'KEY+BOOK', d.x-camX-28, d.y+86, 12, open?'#bbf7d0':'#fde047');
+    }
+  }
+  if(boss && boss.alive){
+    const bossColor = boss.flash>0 ? '#fef08a' : '#7f1d1d';
+    drawRect(boss.x,boss.y,boss.w,boss.h,bossColor,'#fecaca');
+    // horns, shell, eyes, and fire belly for a big original final boss look
+    drawRect(boss.x+15,boss.y-20,34,24,'#facc15','#fff7ed');
+    drawRect(boss.x+120,boss.y-20,34,24,'#facc15','#fff7ed');
+    drawRect(boss.x+34,boss.y+55,104,72,'#14532d','#bbf7d0');
+    drawRect(boss.x+45,boss.y+35,16,16,'#111827','#fff');
+    drawRect(boss.x+105,boss.y+35,16,16,'#111827','#fff');
+    drawText('DUPPA!',boss.x-camX+42,boss.y+25,18,'#fff');
+    drawText('DOWSER',boss.x-camX+38,boss.y+50,18,'#fff');
+    if(boss.phase===2) drawText('ANGRY!',boss.x-camX+45,boss.y-30,16,'#fca5a5');
+    ctx.fillStyle='#111827'; ctx.fillRect(560,48,300,18);
+    ctx.fillStyle=player.star>0?'#facc15':'#ef4444'; ctx.fillRect(560,48,300*Math.max(0,boss.hp/boss.maxHp),18);
+    drawText('Duppa! Dowser HP',400,64,16,'#fff');
+    drawText('Door: '+(player.hasKey?'KEY ✓':'KEY')+' + '+(player.hasBook?'LIBRARY BOOK ✓':'LIBRARY BOOK')+' + DEFEAT DUPPA', 430, 91, 14, '#fde047');
+    drawText(player.star>0?'STAR SHOTS x3 + star crash':'150 HP: Duppa ignores platforms. Triple jump, keep distance, press F.',500,84,15,player.star>0?'#fde047':'#fecaca');
+  }
+  if(stage===10){
+    const r=finalDoorRequirements();
+    ctx.fillStyle='rgba(0,0,0,.70)'; ctx.fillRect(300,108,620,34);
+    ctx.strokeStyle='#f7d354'; ctx.strokeRect(300,108,620,34);
+    drawText('Grand Library Door: '+(r.key?'KEY ✓':'KEY needed')+' | '+(r.book?'LIBRARY BOOK ✓':'LIBRARY BOOK needed')+' | '+(r.boss?'DUPPA defeated ✓':'defeat Duppa'), 316,131,16, r.open?'#86efac':'#fde047');
+  }
+  for(const s of shots){ drawRect(s.x,s.y,s.w,s.h,'#ffd84d','#fff3a3'); }
+  // player
+  let pc = player.star>0 ? ['#f43f5e','#f59e0b','#22c55e','#38bdf8'][Math.floor(Date.now()/100)%4] : (player.mushroom?'#f97316':'#e5484d');
+  drawRect(player.x,player.y,player.w,player.h,pc,'#fff');
+  ctx.fillStyle='#111'; ctx.fillRect(player.x-camX+(player.facing>0?23:7), player.y+13, 5,5);
+}
+function drawHUD(){
+  ctx.fillStyle='rgba(0,0,0,.55)'; ctx.fillRect(0,0,W,40);
+  drawText(`Stage ${stage}/10`,16,27,18,'#fff');
+  drawText(`Coins/Ammo ${coins}`,130,27,18,'#ffd84d');
+  drawText(`Lives ${player.lives}`,300,27,18,'#fff');
+  drawText(`Key ${player.hasKey?'YES':'NO'}`,390,27,18,player.hasKey?'#86efac':'#fecaca');
+  drawText(`Book ${player.hasBook?'YES':'NO'}`,500,27,18,player.hasBook?'#86efac':'#fecaca');
+  if(!player.hasBook) drawText(`Book token: Stage ${bookHiddenStage}`,610,27,16,'#93c5fd');
+  if(!player.hasKey) drawText(`Key: Stage ${keyHiddenStage}`,780,27,16,'#fde047');
+  if(player.star>0) drawText('STAR POWER',620,27,18,'#fde047');
+  if(messageTimer>0){
+    ctx.fillStyle='rgba(0,0,0,.82)';
+    ctx.fillRect(60,46,840,62);
+    ctx.strokeStyle='#f7d354'; ctx.lineWidth=2; ctx.strokeRect(60,46,840,62);
+    drawText(message, W/2,84,19,'#fff','center');
+  }
+}
+function drawTitle(){
+  ctx.fillStyle='#06070d'; ctx.fillRect(0,0,W,H);
+  drawText('DUPER DARIO BROS',W/2,130,48,'#f7d354','center');
+  drawText('Grand Library Run',W/2,178,34,'#93c5fd','center');
+  drawText('Mission: Run through 10 stages, find the LIBRARY BOOK TOKEN, catch the flying key, stomp enemies, duck under low spaces,',W/2,245,20,'#fff','center');
+  drawText('grab stars, survive big Duppa! Dowser on his own ground layer, use triple jump + coin shots, then unlock the Grand Library Door.',W/2,275,20,'#fff','center');
+  drawText('Press SPACE to start',W/2,360,28,'#86efac','center');
+  drawText('Safe classroom-friendly original platform game — no real Nintendo assets.',W/2,520,14,'#9ca3af','center');
+}
+function drawLibrary(){
+  ctx.fillStyle='#06121f'; ctx.fillRect(0,0,W,H);
+  drawText('GRAND LIBRARY UNLOCKED',W/2,70,42,'#f7d354','center');
+  drawText('Choose one title to remember for your next reading adventure:',W/2,115,22,'#fff','center');
+  books.forEach((b,i)=>{
+    const x = 120 + (i%2)*420, y = 165 + Math.floor(i/2)*56;
+    ctx.fillStyle = rememberedBook===b ? '#14532d' : '#111827'; ctx.fillRect(x,y,360,38);
+    ctx.strokeStyle='#f7d354'; ctx.strokeRect(x,y,360,38);
+    drawText(`${i+1}. ${b}`,x+12,y+25,17,'#fff');
+  });
+  drawText(rememberedBook ? `Remembered: ${rememberedBook}` : 'Press number 1-9 or 0 to pick a book.', W/2,485,22,'#86efac','center');
+  drawText('Press ENTER after choosing to win.', W/2,525,18,'#fff','center');
+}
+function drawGameover(){ ctx.fillStyle='#120608'; ctx.fillRect(0,0,W,H); drawText('GAME OVER',W/2,230,54,'#ef4444','center'); drawText('Press R to restart from Stage 1.',W/2,300,24,'#fff','center'); }
+function drawWin(){ ctx.fillStyle='#07110a'; ctx.fillRect(0,0,W,H); drawText('YOU WIN!',W/2,190,56,'#86efac','center'); drawText(`Duper Dario remembered: ${rememberedBook || 'a great book'}`,W/2,260,26,'#fff','center'); drawText('Press R to play again.',W/2,340,22,'#f7d354','center'); }
+function draw(){
+  if(state==='title') drawTitle();
+  else if(state==='library') drawLibrary();
+  else if(state==='gameover') drawGameover();
+  else if(state==='win') drawWin();
+  else { drawWorld(); drawHUD(); }
+}
+function loop(){ update(); draw(); requestAnimationFrame(loop); }
+
+window.addEventListener('keydown',e=>{
+  keys[e.key]=true;
+  if([' ','ArrowUp','w','W'].includes(e.key)){ e.preventDefault(); jump(); }
+  if(e.key==='f'||e.key==='F') shoot();
+  if(e.key==='r'||e.key==='R'){ stage=1; coins=0; keyHiddenStage=6; bookHiddenStage=4; player.lives=5; player.hasKey=false; player.hasBook=false; player.mushroom=false; player.h=48; rememberedBook=''; state='play'; makeStage(1); }
+  if(state==='library'){
+    const map={'1':0,'2':1,'3':2,'4':3,'5':4,'6':5,'7':6,'8':7,'9':8,'0':9};
+    if(e.key in map) rememberedBook=books[map[e.key]];
+    if(e.key==='Enter' && rememberedBook) state='win';
+  }
+});
+window.addEventListener('keyup',e=>{ keys[e.key]=false; });
+loop();
+})();
+</script>
+</body>
+</html>
